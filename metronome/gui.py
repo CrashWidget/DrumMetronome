@@ -286,6 +286,8 @@ class BeatIndicator(QWidget):
         self.update()
 
     def set_current(self, beat_idx: int, flash: bool):
+        if beat_idx == self.current_beat and flash == self.flash:
+            return  # avoid redundant repaints at high step rates
         self.current_beat = beat_idx
         self.flash = flash
         self.update()
@@ -361,12 +363,12 @@ class MainWindow(QMainWindow):
         self.groove_library = GrooveLibrary()
         self.groove_routine = GrooveRoutine(self.engine, self.groove_library, parent=self.engine)
 
+        # Audio stream is the master clock for sample-accurate click timing
+        self.engine.attach_audio(self.audio)
+
         self.engine.moveToThread(self.worker_thread)
         self.audio.moveToThread(self.worker_thread)
         # routines move with engine because they are children
-
-        # Internal worker wiring
-        self.engine.click.connect(self.audio.play)
 
         # Helpers
         self.tap = TapTempo()

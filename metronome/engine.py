@@ -2,8 +2,16 @@ from PyQt5.QtCore import QObject, QTimer, pyqtSignal, Qt, QElapsedTimer, pyqtSlo
 
 
 class MetronomeEngine(QObject):
+    """Holds tempo/meter state and relays step events to the UI and routines.
+
+    Timing normally comes from the audio stream (sample-accurate, clocked by
+    the sound card — see ClickStreamDevice in audio.py), which is immune to
+    OS timer jitter at high BPM. A QTimer path remains as a visual-only
+    fallback when no audio output is available.
+    """
+
     tick = pyqtSignal(int, int, bool, bool)  # step_index, beat_index, is_beat, is_accent
-    click = pyqtSignal(bool)  # is_accent (emitted when a sound should play)
+    click = pyqtSignal(bool)  # is_accent (fallback mode only; the stream renders its own clicks)
     barAdvanced = pyqtSignal(int)  # bar_index
     bpmChanged = pyqtSignal(int)
     runningChanged = pyqtSignal(bool)
@@ -18,6 +26,10 @@ class MetronomeEngine(QObject):
         self._mute_bars_on = 2
         self._mute_bars_off = 0
 
+        # Audio stream master clock (attached via attach_audio)
+        self._audio = None
+        self._stream_mode = False
+
         # Timer is created in initialize() to ensure thread affinity
         self._timer = None
         self._running = False
@@ -26,16 +38,25 @@ class MetronomeEngine(QObject):
         self._beat_index = 0
         self._bar_index = 0
 
-        # High-resolution scheduling
+        # High-resolution scheduling (fallback mode)
         self._clock = QElapsedTimer()
         self._step_ns = 0
         self._next_due_ns = 0
 
         self._recompute_interval()
 
+    def attach_audio(self, audio):
+        """Wire the sample-accurate audio stream as the master clock.
+
+        Call before moveToThread; engine and audio must share thread affinity.
+        """
+        self._audio = audio
+        audio.stream.stepGenerated.connect(self._on_stream_step)
+        audio.stream.barGenerated.connect(self._on_stream_bar)
+
     @pyqtSlot()
     def initialize(self):
-        """Create timer in the worker thread."""
+        """Create fallback timer in the worker thread."""
         if self._timer is not None:
             return
         self._timer = QTimer(self)
@@ -54,6 +75,7 @@ class MetronomeEngine(QObject):
         if bpm != self._bpm:
             self._bpm = bpm
             self._recompute_interval()
+            self._push_timing()
             self.bpmChanged.emit(self._bpm)
 
     @property
@@ -66,6 +88,8 @@ class MetronomeEngine(QObject):
         if beats != self._beats_per_bar:
             self._beats_per_bar = beats
             self._reset_counters()
+            if self._audio is not None:
+                self._audio.stream.set_meter(beats)
 
     @property
     def subdivision(self) -> int:
@@ -78,6 +102,9 @@ class MetronomeEngine(QObject):
             self._subdivision = subdiv
             self._recompute_interval()
             self._reset_counters()
+            self._push_timing()
+            if self._audio is not None:
+                self._audio.stream.reset_counters()
 
     @property
     def accent_on_one(self) -> bool:
@@ -86,6 +113,8 @@ class MetronomeEngine(QObject):
     @pyqtSlot(bool)
     def set_accent_on_one(self, on: bool):
         self._accent_on_one = bool(on)
+        if self._audio is not None:
+            self._audio.stream.set_accent(self._accent_on_one)
 
     @property
     def mute_bars_on(self) -> int:
@@ -94,6 +123,7 @@ class MetronomeEngine(QObject):
     @pyqtSlot(int)
     def set_mute_bars_on(self, bars: int):
         self._mute_bars_on = max(1, int(bars))
+        self._push_mute()
 
     @property
     def mute_bars_off(self) -> int:
@@ -102,27 +132,66 @@ class MetronomeEngine(QObject):
     @pyqtSlot(int)
     def set_mute_bars_off(self, bars: int):
         self._mute_bars_off = max(0, int(bars))
+        self._push_mute()
 
     def is_running(self) -> bool:
         return self._running
 
+    def _push_timing(self):
+        if self._audio is not None:
+            self._audio.stream.set_timing(self._bpm, self._subdivision)
+
+    def _push_mute(self):
+        if self._audio is not None:
+            self._audio.stream.set_mute(self._mute_bars_on, self._mute_bars_off)
+
+    def _push_all_params(self):
+        stream = self._audio.stream
+        stream.set_timing(self._bpm, self._subdivision)
+        stream.set_meter(self._beats_per_bar)
+        stream.set_accent(self._accent_on_one)
+        stream.set_mute(self._mute_bars_on, self._mute_bars_off)
+
     @pyqtSlot()
     def start(self):
-        if not self._running:
-            # Initialize high-res clock and schedule first tick precisely
+        if self._running:
+            return
+        if self._audio is not None and self._audio.stream_ready():
+            # Audio-clock mode: the stream schedules clicks sample-accurately
+            self._stream_mode = True
+            self._push_all_params()
+            self._audio.ensure_output_running()
+            self._audio.stream.transport_start()
+        else:
+            # Visual-only fallback: no audio device available
+            self._stream_mode = False
+            if self._timer is None:
+                self.initialize()
             self._clock.start()
             now_ns = self._clock.nsecsElapsed()
             self._next_due_ns = now_ns + self._step_ns
             self._schedule_next(now_ns)
-            self._running = True
-            self.runningChanged.emit(True)
+        self._running = True
+        self.runningChanged.emit(True)
 
     @pyqtSlot()
     def stop(self):
         if self._running:
-            self._timer.stop()
+            if self._stream_mode and self._audio is not None:
+                self._audio.stream.transport_stop()
+            if self._timer is not None:
+                self._timer.stop()
             self._running = False
             self.runningChanged.emit(False)
+
+    # -- Stream-driven events (audio clock is master) --
+    def _on_stream_step(self, step_idx: int, beat_idx: int, is_beat: bool, is_accent: bool):
+        if self._running and self._stream_mode:
+            self.tick.emit(step_idx, beat_idx, is_beat, is_accent)
+
+    def _on_stream_bar(self, bar_idx: int):
+        if self._running and self._stream_mode:
+            self.barAdvanced.emit(bar_idx)
 
     def _reset_counters(self):
         self._step_index = 0
@@ -134,10 +203,10 @@ class MetronomeEngine(QObject):
         # One beat duration (quarter) = 60000 / bpm
         # Subdivide beat by _subdivision
         subdiv = max(1, self._subdivision)
-        
+
         # High-resolution nanoseconds for precise scheduling
         self._step_ns = int((60_000_000_000) / (self._bpm * subdiv))
-        
+
         # If running, we do NOT reset next_due_ns here.
         # We allow the existing timer/loop to pick up the new step size naturally.
         # This prevents phase jumps and double-scheduling when set_bpm is called inside a tick.
@@ -163,7 +232,7 @@ class MetronomeEngine(QObject):
                     cycle = self._mute_bars_on + self._mute_bars_off
                     if (self._bar_index % cycle) >= self._mute_bars_on:
                         is_muted = True
-                
+
                 if not is_muted:
                     self.click.emit(is_accent)
 
@@ -292,4 +361,3 @@ class TempoLadderRoutine(QObject):
                 next_bpm = self._end_bpm
 
         self._engine.set_bpm(next_bpm)
-    
